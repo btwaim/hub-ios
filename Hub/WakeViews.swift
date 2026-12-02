@@ -61,6 +61,10 @@ struct AlarmView: View {
 
                 Section {
                     Toggle(isOn: $alarms.enabled) { Label("Wecker nach Stundenplan", systemImage: "alarm.fill") }
+                    Picker(selection: $alarms.bus) {
+                        Text("Fahrrad/Roller · 07:25").tag(false)
+                        Text("Bus · 07:00").tag(true)
+                    } label: { Label("Zur 2. Stunde mit", systemImage: alarms.bus ? "bus.fill" : "bicycle") }
                     Toggle(isOn: $alarms.gentle) { Label("Hub-Weckton (melodisch, wird lauter)", systemImage: "music.note") }
                     if alarms.gentle {
                         Toggle(isOn: $alarms.lead) { Label("3 Min sanfter Vorlauf", systemImage: "chart.line.uptrend.xyaxis") }

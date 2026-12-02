@@ -298,7 +298,7 @@ final class School: ObservableObject {
         }
         let p = min(first.period ?? 3, 3)
         let r = Self.rules[p] ?? Self.rules[3]!
-        return WakePlan(date: date, free: false, wake: r.wake, period: first.period, subject: first.subject, off: r.off, latest: r.latest)
+        return WakePlan(date: date, free: false, wake: p == 2 ? Alarms.secondTime : r.wake, period: first.period, subject: first.subject, off: r.off, latest: r.latest)
     }
 
     /// Tag, für den der nächste Wecker gilt: vor 9 Uhr heute, danach morgen

@@ -16,8 +16,18 @@ final class Alarms: ObservableObject {
     static let soundLead = "hub-wake.caf"        // startet 3 Min vor der Weckzeit fast unhörbar, zur Weckzeit laut
     static let soundShort = "hub-wake-kurz.caf"  // 45 s von leise auf laut
     static let leadSeconds: Double = 180
+    /// Zur 2. Stunde: mit dem Bus früher los (07:00) als mit Fahrrad/Roller (07:25)
+    static var busToSecond: Bool { UserDefaults.standard.bool(forKey: "secondBus") }
+    static var secondTime: String { busToSecond ? "07:00" : "07:25" }
+    @Published var bus: Bool = UserDefaults.standard.bool(forKey: "secondBus") {
+        didSet {
+            UserDefaults.standard.set(bus, forKey: "secondBus")
+            recompute()
+            Task { await reschedule() }
+        }
+    }
     /// mögliche Weckzeiten (Hub-Regeln) – für die Zeiten der Licht-Automationen
-    static let ruleTimes = ["06:25", "07:25", "08:30"]
+    static var ruleTimes: [String] { ["06:25", secondTime, "08:30"] }
 
     /// 3 Minuten sanfter Vorlauf (Studien: langsamer Anstieg → bessere Laune, nicht später wach)
     @Published var lead: Bool = UserDefaults.standard.object(forKey: "alarmLead") as? Bool ?? true {
@@ -71,7 +81,7 @@ final class Alarms: ObservableObject {
     @Published private(set) var overrides: [String: String] = Store.load([String: String].self, "wakeOverrides.json") ?? [:]
     static let off = "aus"
     struct Preset: Hashable { let label: String; let time: String }
-    static let presets = [Preset(label: "1. Stunde", time: "06:25"), Preset(label: "2. Stunde", time: "07:25"), Preset(label: "ab 3. Stunde", time: "08:30")]
+    static var presets: [Preset] { [Preset(label: "1. Stunde", time: "06:25"), Preset(label: "2. Stunde", time: secondTime), Preset(label: "ab 3. Stunde", time: "08:30")] }
     @Published var enabled: Bool = UserDefaults.standard.object(forKey: "alarmsOn") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(enabled, forKey: "alarmsOn")
@@ -101,7 +111,7 @@ final class Alarms: ObservableObject {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
         return f.string(from: Date())
     }
-    private static func period(of time: String) -> Int? { ["06:25": 1, "07:25": 2, "08:30": 3][time] }
+    private static func period(of time: String) -> Int? { ["06:25": 1, "07:00": 2, "07:25": 2, "08:30": 3][time] }
     private static func weekday(_ iso: String) -> String? {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
         guard let d = f.date(from: iso) else { return nil }
@@ -121,7 +131,12 @@ final class Alarms: ObservableObject {
             overrides = overrides.filter { $0.key >= today }
             Store.save(overrides, "wakeOverrides.json")
         }
-        var out = raw.map { Self.applying(overrides[$0.date], to: $0) }
+        // 2. Stunde: Weckzeit je nach Bus/Fahrrad (egal ob der Plan von WebUntis oder vom PC kommt)
+        let second = raw.map { d -> WakeDay in
+            guard !d.free, d.period == 2 || d.wake == "07:25" || d.wake == "07:00" else { return d }
+            return WakeDay(date: d.date, free: false, wake: Self.secondTime, label: d.label, period: 2, subject: d.subject)
+        }
+        var out = second.map { Self.applying(overrides[$0.date], to: $0) }
         // eigene Zeit an einem Tag, den der Stundenplan (noch) nicht kennt
         for (date, v) in overrides where v != Self.off && !raw.contains(where: { $0.date == date }) {
             out.append(WakeDay(date: date, free: false, wake: v, label: Self.weekday(date), period: Self.period(of: v), subject: nil))
