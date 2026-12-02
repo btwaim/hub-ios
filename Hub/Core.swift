@@ -133,7 +133,7 @@ struct WakeDay: Codable, Hashable, Identifiable {
     var wakeDate: Date? {
         guard !free, let wake else { return nil }
         let f = DateFormatter()
-        f.locale = Locale(identifier: "de_DE")
+        f.locale = Locale(identifier: "en_US_POSIX")   // feste Formate immer POSIX (sonst Ärger mit 12-h-Einstellung)
         f.dateFormat = "yyyy-MM-dd HH:mm"
         return f.date(from: "\(date) \(wake)")
     }

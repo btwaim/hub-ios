@@ -207,17 +207,31 @@ final class Alarms: ObservableObject {
         }
     }
 
-    func reschedule() async {
+    /// Weckzeit plausibel? (Schutz gegen kaputte Daten: nie mitten in der Nacht oder am Nachmittag klingeln)
+    static func plausible(_ d: Date) -> Bool {
+        let h = Calendar.current.component(.hour, from: d)
+        return h >= 4 && h < 11
+    }
+
+    /// ALLE Wecker dieser App bei iOS löschen – auch „Geister“ aus alten Installationen/verlorenen IDs
+    private func cancelAll() {
         let manager = AlarmManager.shared
         for s in storedIDs { if let id = UUID(uuidString: s) { try? manager.cancel(id: id) } }
+        for a in (try? manager.alarms) ?? [] { try? manager.cancel(id: a.id) }
         storedIDs = []
+    }
+
+    func reschedule() async {
+        let manager = AlarmManager.shared
+        cancelAll()
         scheduled = [:]
         guard enabled else { status = "Wecker aus"; return }
         guard await authorized() else { if status.isEmpty { status = "Wecker nicht erlaubt" }; return }
 
         var ids: [String] = []
         for day in days {
-            guard let when = day.wakeDate, when.addingTimeInterval(gentle && lead ? -Alarms.leadSeconds : 0) > Date() else { continue }
+            guard let when = day.wakeDate, Self.plausible(when), when.addingTimeInterval(gentle && lead ? -Alarms.leadSeconds : 0) > Date() else { continue }
+            guard !scheduled.values.contains(where: { abs($0.timeIntervalSince(when)) < 60 }) else { continue }   // keine doppelten
             let id = UUID()
             let title = overrides[day.date] != nil ? "Guten Morgen · deine Weckzeit"
                       : day.period.map { "Guten Morgen · \($0). Stunde\(day.subject.map { " \($0)" } ?? "")" } ?? "Guten Morgen"
@@ -251,7 +265,10 @@ final class Alarms: ObservableObject {
         let ips = activeLamps.map(\.ip)
         var on = false
         var note: String
-        if ips.isEmpty {
+        let stunde = Calendar.current.component(.hour, from: Date())
+        if !(4..<12).contains(stunde) && !(lightTestUntil.map { $0 > Date() } ?? false) {
+            note = "Außerhalb der Weckzeit (\(stunde) Uhr) – Licht bleibt, wie es ist"
+        } else if ips.isEmpty {
             note = "Keine WiZ-Lampe gewählt (Hub → Wecker → Aufstehlicht)"
         } else if let t = lightTestUntil, t > Date() {
             let n = await WiZ.wake(ips); on = true
