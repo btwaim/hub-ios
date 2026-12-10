@@ -215,7 +215,9 @@ final class Alarms: ObservableObject {
     func testAlarm() async {
         guard await authorized() else { return }
         do {
-            _ = try await AlarmManager.shared.schedule(id: UUID(), configuration: config(Date().addingTimeInterval(60), title: "Hub-Testwecker", short: true))
+            let id = UUID(), at = Date().addingTimeInterval(60)
+            _ = try await AlarmManager.shared.schedule(id: id, configuration: config(at, title: "Hub-Testwecker", short: true))
+            var s = storedAlarms; s[id.uuidString] = "\(at.timeIntervalSince1970);test"; storedAlarms = s   // gerade fällig → wird beim Neustellen nicht gelöscht
             status = "Testwecker klingelt in einer Minute (kurze Fassung: 45 s von leise auf laut)"
         } catch {
             status = "Testwecker ging nicht: \(error.localizedDescription)"
@@ -228,39 +230,115 @@ final class Alarms: ObservableObject {
         return h >= 4 && h < 11
     }
 
-    /// ALLE Wecker dieser App bei iOS löschen – auch „Geister“ aus alten Installationen/verlorenen IDs
-    private func cancelAll() {
-        let manager = AlarmManager.shared
-        for s in storedIDs { if let id = UUID(uuidString: s) { try? manager.cancel(id: id) } }
-        for a in (try? manager.alarms) ?? [] { try? manager.cancel(id: a.id) }
-        storedIDs = []
+    /// Wecker, die diese App bei iOS gestellt hat: ID → "Start (Unix-Sekunden);Ton". So bleibt beim Neustellen jeder
+    /// unveränderte Wecker einfach stehen, statt gelöscht und neu angelegt zu werden.
+    private var storedAlarms: [String: String] {
+        get { (UserDefaults.standard.dictionary(forKey: "alarmStarts") as? [String: String]) ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "alarmStarts") }
+    }
+    /// Tage, deren Wecker iOS nach dem letzten Stellen wirklich in seiner Liste hat
+    @Published private(set) var confirmed: Set<String> = []
+    /// schon einmal bei iOS nachgefragt (vorher keine Warnung zeigen)
+    @Published private(set) var checked = false
+    private var running = false, again = false
+
+    /// Weckt dieser Tag wirklich? (von iOS bestätigt)
+    func isSet(_ date: String) -> Bool { confirmed.contains(date) }
+
+    /// Wecker neu stellen. Nie zwei Läufe gleichzeitig (sonst doppelte oder verlorene Wecker): kommt ein Aufruf,
+    /// während einer läuft, wird danach einfach noch einmal gerechnet.
+    func reschedule() async {
+        if running { again = true; return }
+        running = true
+        repeat { again = false; await rescheduleOnce() } while again
+        running = false
     }
 
-    func reschedule() async {
+    // 10.12.: Ein eigener 08:00-Wecker hat nicht geklingelt. Ursache: Jedes Neustellen (App öffnen, Hintergrund-Abruf,
+    // Aufstehlicht-Kurzbefehl – der für die 3. Stunde läuft bei 30 Min Vorlauf genau um 08:00) hat ALLE Wecker gelöscht
+    // und nur die neu gestellt, die noch in der Zukunft liegen. Ein gerade fälliger oder klingelnder Wecker war damit weg.
+    // Jetzt: Unveränderte Wecker bleiben stehen, ein klingelnder oder gerade fälliger Wecker wird nie angefasst.
+    private func rescheduleOnce() async {
         let manager = AlarmManager.shared
-        cancelAll()
-        scheduled = [:]
-        guard enabled else { status = "Wecker aus"; return }
-        guard await authorized() else { if status.isEmpty { status = "Wecker nicht erlaubt" }; return }
+        let now = Date()
+        let soundKey = !gentle ? "standard" : lead ? "vorlauf" : "kurz"
 
-        var ids: [String] = []
-        for day in days {
-            guard let when = day.wakeDate, Self.plausible(when), when.addingTimeInterval(gentle && lead ? -Alarms.leadSeconds : 0) > Date() else { continue }
-            guard !scheduled.values.contains(where: { abs($0.timeIntervalSince(when)) < 60 }) else { continue }   // keine doppelten
+        // 1. Welche Wecker sollen stehen?
+        var want: [(date: String, when: Date, start: Date, title: String)] = []
+        if enabled {
+            for day in days {
+                guard let when = day.wakeDate else { continue }
+                let own = overrides[day.date] != nil
+                guard own || Self.plausible(when) else { continue }          // deine eigene Zeit gilt immer, auch 11:30 oder 03:00
+                guard !want.contains(where: { abs($0.when.timeIntervalSince(when)) < 60 }) else { continue }   // keine doppelten
+                let start = when.addingTimeInterval(gentle && lead ? -Alarms.leadSeconds : 0)
+                let title = own ? "Guten Morgen · deine Weckzeit"
+                          : day.period.map { "Guten Morgen · \($0). Stunde\(day.subject.map { " \($0)" } ?? "")" } ?? "Guten Morgen"
+                want.append((day.date, when, start, title))
+            }
+        }
+
+        // 2. Vorhandene Wecker abgleichen: passende bleiben, klingelnde/gerade fällige bleiben, der Rest geht
+        var known = storedAlarms
+        var keep: [String: String] = [:]
+        var idOf: [String: String] = [:]                                     // Tag → Wecker-ID
+        var covered = Set<Int>()
+        for a in (try? manager.alarms) ?? [] {
+            let key = a.id.uuidString
+            let parts = known[key]?.split(separator: ";").map(String.init) ?? []
+            let start = parts.first.flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
+            let sameSound = parts.count > 1 && parts[1] == soundKey
+            if let start, sameSound, let i = want.indices.first(where: { !covered.contains($0) && abs(want[$0].start.timeIntervalSince(start)) < 30 }) {
+                covered.insert(i); keep[key] = known[key]; idOf[want[i].date] = key
+                continue
+            }
+            let due = start.map { $0 > now.addingTimeInterval(-15 * 60) && $0 < now.addingTimeInterval(2 * 60) } ?? false
+            if a.state == .alerting || due { if let v = known[key] { keep[key] = v }; continue }   // klingelt gerade / ist gerade dran
+            try? manager.cancel(id: a.id)
+            known.removeValue(forKey: key)
+        }
+        storedIDs = []                                                       // altes Format (nur IDs) nicht mehr nötig
+
+        // 3. Fehlende Wecker stellen
+        scheduled = [:]
+        for (i, w) in want.enumerated() where covered.contains(i) { scheduled[w.date] = w.when }
+        if !enabled { storedAlarms = keep; verify(idOf); status = "Wecker aus"; return }
+        if want.indices.contains(where: { !covered.contains($0) && want[$0].start > now }) {
+            guard await authorized() else { storedAlarms = keep; verify(idOf); if status.isEmpty { status = "Wecker nicht erlaubt" }; return }
+        }
+        var failed = false
+        for (i, w) in want.enumerated() where !covered.contains(i) && w.start > now {
             let id = UUID()
-            let title = overrides[day.date] != nil ? "Guten Morgen · deine Weckzeit"
-                      : day.period.map { "Guten Morgen · \($0). Stunde\(day.subject.map { " \($0)" } ?? "")" } ?? "Guten Morgen"
             do {
-                _ = try await manager.schedule(id: id, configuration: config(when, title: title))
-                ids.append(id.uuidString)
-                scheduled[day.date] = when
+                _ = try await manager.schedule(id: id, configuration: config(w.when, title: w.title))
+                keep[id.uuidString] = "\(w.start.timeIntervalSince1970);\(soundKey)"
+                idOf[w.date] = id.uuidString
+                scheduled[w.date] = w.when
             } catch {
+                failed = true
                 status = "Wecker konnte nicht gestellt werden: \(error.localizedDescription)"
             }
         }
-        storedIDs = ids
-        if !ids.isEmpty { status = "\(ids.count) Wecker gestellt" }
-        else if status.isEmpty || status.hasPrefix("Wecker aus") { status = "Keine Schultage mit Weckzeit gefunden" }
+        storedAlarms = keep
+        verify(idOf)
+        if failed { return }
+        let missing = scheduled.keys.filter { !confirmed.contains($0) }.count
+        if missing > 0 { status = "⚠︎ \(missing) Wecker fehlt bei iOS – Wecker-Seite nach unten ziehen" }
+        else if !scheduled.isEmpty { status = "✓ \(scheduled.count) Wecker bei iOS hinterlegt" }
+        else { status = "Keine Schultage mit Weckzeit gefunden" }
+    }
+
+    /// Fragt iOS, welche Wecker wirklich hinterlegt sind, und meldet das dem PC (dort sichtbar, falls mal etwas nicht klingelt)
+    private func verify(_ idOf: [String: String]) {
+        let ios = Set(((try? AlarmManager.shared.alarms) ?? []).map(\.id.uuidString))
+        confirmed = Set(idOf.filter { ios.contains($0.value) }.map(\.key))
+        checked = true
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        let list = scheduled.sorted { $0.value < $1.value }.map { "\(f.string(from: $0.value))\(confirmed.contains($0.key) ? "" : " (fehlt)")" }
+        let sig = list.joined(separator: ",") + "|\(ios.count)"
+        guard sig != UserDefaults.standard.string(forKey: "alarmReport") else { return }   // nur bei Änderungen
+        UserDefaults.standard.set(sig, forKey: "alarmReport")
+        HubStore.shared.act(["type": "alarm-status", "alarms": list, "ios": ios.count, "at": Date().timeIntervalSince1970])
     }
 
     // MARK: Aufstehlicht (WiZ, direkt vom iPhone)

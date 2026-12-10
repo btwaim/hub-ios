@@ -178,6 +178,13 @@ struct AlarmView: View {
                 Text(alarms.overrides[n.day.date] != nil ? "Deine eigene Weckzeit"
                      : [n.day.period.map { "\($0). Stunde" }, n.day.subject].compactMap { $0 }.joined(separator: " · "))
                     .font(.headline)
+                if alarms.checked && alarms.enabled {
+                    let ok = alarms.isSet(n.day.date)
+                    Label(ok ? "Bei iOS gestellt" : "Nicht bei iOS gestellt – Seite nach unten ziehen", systemImage: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background((ok ? Color.white.opacity(0.18) : Color.red.opacity(0.55)), in: Capsule())
+                }
                 if let off = n.plan?.off, let latest = n.plan?.latest {
                     Label("Offline \(off) · spätestens \(latest) schlafen", systemImage: "moon.stars.fill").font(.subheadline).foregroundStyle(.white.opacity(0.85))
                 }
