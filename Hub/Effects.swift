@@ -21,6 +21,10 @@ struct Biquad {
 final class BassProcessor: @unchecked Sendable {
     /// Bass-Änderung gegenüber der gespeicherten Datei in Prozentpunkten (−100 … +100)
     var delta: Double = 0 { didSet { dirty = true } }
+    /// Lautstärke-Boost wie am PC (1 = 100 %, bis 3 = 300 %): danach ein Limiter, damit nichts übersteuert
+    var boost: Float = 1
+    private var limGain: Float = 1, limRel: Float = 0
+    private static let ceiling: Float = 0.891          // −1 dBFS wie der Limiter am PC
     private var dirty = true
     private var sampleRate: Double = 44100
     private var channels = 2
@@ -41,6 +45,8 @@ final class BassProcessor: @unchecked Sendable {
         self.sampleRate = sampleRate
         self.channels = max(1, channels)
         ch = Array(repeating: Chan(), count: self.channels)
+        limGain = 1
+        limRel = Float(exp(-1 / (0.08 * sampleRate)))   // Limiter lässt in ~80 ms wieder los
         dirty = true
     }
 
@@ -80,7 +86,8 @@ final class BassProcessor: @unchecked Sendable {
     }
 
     func process(_ list: UnsafeMutableAudioBufferListPointer, frames: Int) {
-        if abs(delta) < 0.5 { return }
+        let bassOn = abs(delta) >= 0.5, boostOn = boost > 1.001
+        if !bassOn && !boostOn { return }
         if dirty { update() }
         let n = min(list.count, ch.count, 8)
         guard n > 0 else { return }
@@ -89,23 +96,38 @@ final class BassProcessor: @unchecked Sendable {
             ptrs[c] = p
         }
         var sumIn: Double = 0, sumOut: Double = 0
+        let top = Self.ceiling, lr = limRel, gain = boost
         for i in 0..<frames {
-            var peakAbs: Float = 0
-            for c in 0..<n {
-                let x = ptrs[c]![i]
-                let kw = ch[c].kInHP.run(ch[c].kInHS.run(x)); sumIn += Double(kw * kw)
-                var y = ch[c].peak.run(ch[c].shelf.run(x))
-                if saturate { y = tanhf(k * max(-1, min(1, y * pre))) / tanhK * post }
-                tmp[c] = y
-                peakAbs = max(peakAbs, abs(y))
+            if bassOn {
+                var peakAbs: Float = 0
+                for c in 0..<n {
+                    let x = ptrs[c]![i]
+                    let kw = ch[c].kInHP.run(ch[c].kInHS.run(x)); sumIn += Double(kw * kw)
+                    var y = ch[c].peak.run(ch[c].shelf.run(x))
+                    if saturate { y = tanhf(k * max(-1, min(1, y * pre))) / tanhK * post }
+                    tmp[c] = y
+                    peakAbs = max(peakAbs, abs(y))
+                }
+                let g = saturate ? compress(peakAbs) : 1
+                for c in 0..<n {
+                    let y = tmp[c] * g
+                    let kw = ch[c].kOutHP.run(ch[c].kOutHS.run(y)); sumOut += Double(kw * kw)
+                    tmp[c] = y * makeup
+                }
+            } else {
+                for c in 0..<n { tmp[c] = ptrs[c]![i] }
             }
-            let g = saturate ? compress(peakAbs) : 1
-            for c in 0..<n {
-                let y = tmp[c] * g
-                let kw = ch[c].kOutHP.run(ch[c].kOutHS.run(y)); sumOut += Double(kw * kw)
-                ptrs[c]![i] = max(-1, min(1, y * makeup))   // wie WebAudio am Ausgang: hart bei ±1
+            if boostOn {
+                // lauter machen, Spitzen sofort auf −1 dB abfangen, langsam wieder loslassen
+                var pk: Float = 0
+                for c in 0..<n { tmp[c] *= gain; pk = max(pk, abs(tmp[c])) }
+                let need: Float = pk > top ? top / pk : 1
+                limGain = need < limGain ? need : lr * limGain + (1 - lr) * need
+                for c in 0..<n { tmp[c] *= limGain }
             }
+            for c in 0..<n { ptrs[c]![i] = max(-1, min(1, tmp[c])) }   // wie WebAudio am Ausgang: hart bei ±1
         }
+        guard bassOn else { return }
         // Lautheit angleichen: die ersten 8 s laufender Mittelwert, danach gleitend (≈ 8 s) – wie ein fester Ausgleich pro Song
         let t = Double(frames) / sampleRate
         seen += t

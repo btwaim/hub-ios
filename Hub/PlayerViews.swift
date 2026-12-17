@@ -173,7 +173,7 @@ struct PlayerView: View {
         .task(id: player.current?.id) { await lyrics.load(player.current) }
         .sheet(isPresented: $showFx) {
             FxSheet()
-                .presentationDetents([.height(470)])
+                .presentationDetents([.height(550)])
                 .presentationBackground(.ultraThinMaterial)
                 .presentationCornerRadius(32)
         }
@@ -286,6 +286,8 @@ struct PlayerView: View {
                     .background(Color.white.opacity(player.spatial ? 0.2 : 0), in: Circle())
             }
             Spacer()
+            mp3Menu
+            Spacer()
             Menu {
                 Button("Aus") { player.setSleep(.off) }
                 Button("15 Minuten") { player.setSleep(.minutes(15)) }
@@ -304,6 +306,30 @@ struct PlayerView: View {
         .font(.system(size: 18))
         .buttonStyle(.plain)
         .padding(.horizontal, 4)
+    }
+
+    /// Song als MP3 – genau so, wie er gerade klingt (Tempo, Bass, Hall, Boost); der PC rechnet, danach Teilen/Sichern
+    private var mp3Menu: some View {
+        Menu {
+            Section("Als MP3 – genau so, wie du es hörst") {
+                Button { player.exportMP3(seconds: 0) } label: { Label("Ganzer Song", systemImage: "music.note") }
+                Button { player.exportMP3(seconds: 30) } label: { Label("30 Sekunden ab \(formatTime(player.time))", systemImage: "30.circle") }
+                Button { player.exportMP3(seconds: 15) } label: { Label("15 Sekunden ab \(formatTime(player.time))", systemImage: "15.circle") }
+            }
+        } label: {
+            Group {
+                if player.exporting != nil { ProgressView().tint(.white) }
+                else { Image(systemName: "arrow.down.circle") }
+            }
+            .foregroundStyle(player.exporting != nil ? Color.white : .white.opacity(0.45))
+            .frame(width: 34, height: 34)
+            .background(Color.white.opacity(player.exporting != nil ? 0.2 : 0), in: Circle())
+        }
+        .disabled(player.exporting != nil || player.current == nil)
+        .accessibilityLabel(player.exporting != nil ? "MP3 wird gerechnet" : "Als MP3 herunterladen")
+        .sheet(item: $player.exported) { f in
+            ActivityView(items: [f.url]).presentationDetents([.medium, .large]).ignoresSafeArea()
+        }
     }
 
     private func modeButton(_ m: Mode, _ on: String, _ off: String) -> some View {
@@ -365,6 +391,11 @@ struct FxSheet: View {
             }
             Toggle(isOn: Binding(get: { reverb }, set: { reverb = $0; apply() })) {
                 Label("Hall", systemImage: "waveform.path").font(.subheadline.weight(.semibold))
+            }
+            // Lautstärke über 100 % (wie am PC bis 300 %): sofort hörbar, steckt auch in der MP3
+            sliderRow("Lautstärke", "speaker.wave.2.fill", player.boost > 100.5 ? "Boost \(Int(player.boost.rounded())) %" : "100 %") {
+                Slider(value: $player.boost, in: 100...300, step: 10)
+                    .tint(player.boost > 100.5 ? .orange : .purple)
             }
             Label(status, systemImage: statusIcon)
                 .font(.footnote).foregroundStyle(.secondary)
@@ -628,4 +659,13 @@ enum LCD {
         c.fill(screen, with: .linearGradient(Gradient(colors: [.white.opacity(0.10), .clear, Color(red: 0.16, green: 0.24, blue: 0.43).opacity(0.08)]),
                                              startPoint: CGPoint(x: 0, y: rect.minY), endPoint: CGPoint(x: 0, y: rect.maxY)))
     }
+}
+
+/// System-Teilen-Blatt (In Dateien sichern, AirDrop, WhatsApp, …)
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

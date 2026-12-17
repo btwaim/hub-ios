@@ -45,6 +45,15 @@ final class Player: ObservableObject {
             if liveLyrics { pushSurfaces(track: true) } else { LiveActivityManager.shared.end() }
         }
     }
+    /// Lautstärke über 100 % (bis 300 %, wie am PC) – im Audio-Tap mit Limiter, damit nichts übersteuert
+    @Published var boost: Double = Player.savedBoost {
+        didSet { UserDefaults.standard.set(boost, forKey: "boost"); bass.boost = Float(boost / 100) }
+    }
+    private static var savedBoost: Double { let v = UserDefaults.standard.double(forKey: "boost"); return v >= 100 ? min(v, 300) : 100 }
+    /// MP3-Export: Länge in s (0 = ganzer Song), solange der PC rechnet
+    @Published private(set) var exporting: Int?
+    @Published var exported: ExportedFile?
+    struct ExportedFile: Identifiable { let id = UUID(); let url: URL }
     @Published private(set) var sleep: Sleep = .off
     @Published private(set) var sleepEnds: Date?
     @Published var message: String?
@@ -87,6 +96,7 @@ final class Player: ObservableObject {
     }
 
     init() {
+        bass.boost = Float(boost / 100)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         player.automaticallyWaitsToMinimizeStalling = true
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
@@ -266,6 +276,52 @@ final class Player: ObservableObject {
         let wasPlaying = isPlaying
         play(fresh, at: pos)
         if !wasPlaying { player.pause(); isPlaying = false; updateNowPlaying() }
+    }
+
+    // MARK: Als MP3 – genau so, wie es gerade klingt (der PC rendert mit Tempo, Bass, Hall und Boost)
+
+    /// len: 0 = ganzer Song, sonst 15/30 s ab der Stelle, die gerade läuft
+    func exportMP3(seconds len: Int) {
+        guard exporting == nil, let t = current else { return }
+        guard library?.pcOnline == true else { message = "Die MP3 rechnet der PC – der ist gerade nicht erreichbar."; return }
+        let f = currentFx
+        var q = ["r": String(format: "%.2f", f.rate ?? 1), "bs": String(Int(f.bass ?? 0)), "rv": (f.reverb ?? false) ? "1" : "0",
+                 "v": String(Int(boost.rounded())), "len": String(len)]
+        if len > 0 { q["from"] = String(Int(max(0, time) * bakedRate * 1000)) }   // Stelle im Original-Song
+        guard let url = Config.url("/hmp3/\(t.id)", q) else { return }
+        exporting = len
+        let name = Self.mp3Name(t, f, boost: boost, len: len)
+        Task { @MainActor in
+            defer { exporting = nil }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 300
+            do {
+                let (tmp, resp) = try await API.session.download(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { message = "Die MP3 hat nicht geklappt – der PC meldet einen Fehler."; return }
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mp3", isDirectory: true)
+                try? FileManager.default.removeItem(at: dir)                    // alte Exporte weg
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent(name)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+                exported = ExportedFile(url: dest)
+            } catch {
+                message = "Die MP3 hat nicht geklappt – ist der PC an?"
+            }
+        }
+    }
+
+    /// „Künstler - Titel (1.15×, Bass 50 %, 30 s).mp3“
+    static func mp3Name(_ t: Track, _ f: Fx, boost: Double, len: Int) -> String {
+        var tags: [String] = []
+        if let r = f.rate, abs(r - 1) > 0.001 { tags.append(String(format: "%g×", r)) }
+        if let b = f.bass, b > 0 { tags.append("Bass \(Int(b)) %") }
+        if f.reverb == true { tags.append("Hall") }
+        if boost > 100.5 { tags.append("Boost \(Int(boost.rounded())) %") }
+        if len > 0 { tags.append("\(len) s") }
+        let artist = t.artist.components(separatedBy: ", ").first ?? t.artist
+        var base = "\(artist) - \(t.title)" + (tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))")
+        base = base.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined(separator: " ")
+        return String(base.prefix(140)) + ".mp3"
     }
 
     // MARK: Reihenfolge
